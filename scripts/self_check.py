@@ -109,6 +109,145 @@ def main() -> int:
     failed = [k for k, v in checks.items() if not v]
     for key, value in checks.items():
         print(f"  [{'PASS' if value else 'FAIL'}] {key}")
+    if failed:
+        return 1
+    return bit_error_self_check()
+
+
+def bit_error_self_check() -> int:
+    """Live checks for receive-side bit-error injection."""
+    image = b"PATROL-CAM bit-error probe: " + bytes(range(32))
+    limit = 12  # 2-byte header + 10 data bytes per segment
+    checks: dict[str, object] = {}
+
+    def fresh(target_ms: int, bit: int, n_bytes: int = 20, sync: bytes | None = None):
+        call("POST", "/reset")
+        call("POST", "/segment-limit", {"limit": limit})
+        img = call("POST", "/images", {"content_base64": b64(image[:n_bytes])})
+        if sync is not None:
+            call("POST", "/sync", {"content_base64": b64(sync), "note": "probe"})
+        err = call("POST", "/bit-errors", {"target_ms": target_ms, "bit": bit})
+        call("POST", "/advance", {"ms": 2000})
+        return img, err
+
+    # A. header byte error (seq bit) -> sequence broken, image withheld.
+    img, err = fresh(2, 3)
+    record = call("GET", f"/bit-errors/{err['error_id']}")
+    detail = call("GET", f"/images/{img['image_id']}")
+    frames = call("GET", "/received?kind=image")["frames"]
+    checks["header_error_applied"] = record["status"] == "applied"
+    checks["header_region"] = record["region"] == "header"
+    checks["header_frame_and_byte"] = (
+        record["frame_id"] == 1 and record["byte_index_in_segment"] == 1
+    )
+    checks["header_arrival_ms"] = record["arrival_ms"] == 2
+    checks["header_image_withheld"] = (
+        detail["status"] == "error" and detail["content_base64"] is None
+    )
+    checks["header_reason_stated"] = (
+        detail["delivery_reason"].startswith("withheld:")
+        and "segment_header_corrupted" in detail["error"]
+    )
+    checks["header_sender_sent_all"] = (
+        len(frames) == 2 and all(f["completed_ms"] == 12 * (i + 1) for i, f in enumerate(frames))
+    )
+    print(
+        f"\n[A] header bit error  frame={record['frame_id']} byte#{record['byte_index_in_segment']} "
+        f"arrival={record['arrival_ms']}ms status={record['status']}\n"
+        f"    image={detail['status']} reason={detail['delivery_reason']}\n"
+        f"    sender still sent frames={[(f['frame_id'], f['completed_ms']) for f in frames]}"
+    )
+
+    # B. data byte error -> full assembly, SHA mismatch, withheld.
+    img, err = fresh(3, 1)
+    record = call("GET", f"/bit-errors/{err['error_id']}")
+    detail = call("GET", f"/images/{img['image_id']}")
+    checks["data_error_applied"] = record["status"] == "applied"
+    checks["data_region"] = record["region"] == "data"
+    checks["data_byte_index"] = record["data_byte_index"] == 0
+    checks["data_image_withheld"] = (
+        detail["status"] == "error" and detail["content_base64"] is None
+    )
+    checks["data_sha_mismatch"] = detail["received_sha256"] != detail["original_sha256"]
+    checks["data_fully_assembled_but_bad"] = (
+        detail["data_bytes_assembled"] == detail["original_bytes"]
+    )
+    print(
+        f"\n[B] data bit error    frame={record['frame_id']} byte#{record['byte_index_in_segment']} "
+        f"(data#{record['data_byte_index']}) arrival={record['arrival_ms']}ms\n"
+        f"    image={detail['status']} assembled={detail['data_bytes_assembled']}B "
+        f"sha_match={detail['received_sha256'] == detail['original_sha256']}"
+    )
+
+    # C. target ms without any image byte -> missed, image intact.
+    call("POST", "/reset")
+    call("POST", "/segment-limit", {"limit": limit})
+    img = call("POST", "/images", {"content_base64": b64(image[:10])})
+    call("POST", "/advance", {"ms": 12})  # single segment 0..12, then idle
+    err = call("POST", "/bit-errors", {"target_ms": 40, "bit": 0})
+    call("POST", "/advance", {"ms": 100})
+    record = call("GET", f"/bit-errors/{err['error_id']}")
+    detail = call("GET", f"/images/{img['image_id']}")
+    checks["missed_status"] = (
+        record["status"] == "missed"
+        and record["reason"] == "no_image_byte_at_target_ms"
+    )
+    checks["missed_has_no_frame"] = record["frame_id"] is None
+    checks["missed_image_delivered"] = (
+        detail["status"] == "delivered" and detail["verified"] is True
+    )
+    print(
+        f"\n[C] missed target     status={record['status']} reason={record['reason']} "
+        f"image={detail['status']}"
+    )
+
+    # D. LAST flag flipped -> receiver waits forever, sender still sends it all.
+    # Sync takes 0..3, segment #0 3..15, LAST segment 15..27; its header
+    # byte 0 arrives at 16 and bit 7 clears the 0x80 LAST flag.
+    img, err = fresh(16, 7, n_bytes=20, sync=b"TCX")
+    record = call("GET", f"/bit-errors/{err['error_id']}")
+    detail = call("GET", f"/images/{img['image_id']}")
+    frames = call("GET", "/received")["frames"]
+    checks["last_flag_applied"] = record["status"] == "applied"
+    checks["last_flag_image_withheld"] = (
+        detail["status"] == "error" and detail["content_base64"] is None
+    )
+    checks["last_flag_reason"] = "exhausted_without_last_segment" in detail["error"]
+    checks["last_flag_all_frames_arrived"] = all(
+        f["completed_ms"] is not None for f in frames
+    )
+    checks["last_flag_frame_sizes_intact"] = all(
+        f["wire_bytes"] == f["header_bytes"] + f["content_bytes"] for f in frames
+    )
+    print(
+        f"\n[D] last-flag flipped frame={record['frame_id']} arrival={record['arrival_ms']}ms "
+        f"image={detail['status']}\n"
+        f"    frames={[(f['kind'], f['started_ms'], f['completed_ms']) for f in frames]}"
+    )
+
+    # E. one-shot vs stepped advance must agree.
+    def snapshot(chunks):
+        call("POST", "/reset")
+        call("POST", "/segment-limit", {"limit": limit})
+        img = call("POST", "/images", {"content_base64": b64(image[:40])})
+        call("POST", "/bit-errors", {"target_ms": 9, "bit": 6})
+        for chunk in chunks:
+            call("POST", "/advance", {"ms": chunk})
+        return (
+            call("GET", "/bit-errors")["errors"],
+            call("GET", f"/images/{img['image_id']}")["status"],
+            call("GET", "/received")["frames"],
+        )
+
+    one = snapshot([2000])
+    stepped = snapshot([1] * 2000)
+    checks["slice_invariance"] = one == stepped
+    print(f"\n[E] slice invariance one-shot == 2000x1ms: {one == stepped}")
+
+    print()
+    failed = [k for k, v in checks.items() if not v]
+    for key, value in checks.items():
+        print(f"  [{'PASS' if value else 'FAIL'}] {key}")
     return 0 if not failed else 1
 
 

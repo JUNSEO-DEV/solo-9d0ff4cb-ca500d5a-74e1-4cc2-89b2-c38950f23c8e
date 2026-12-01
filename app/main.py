@@ -12,9 +12,17 @@ from fastapi.responses import HTMLResponse
 from .models import (
     AdvanceRequest,
     AdvanceResponse,
+    BitErrorListResponse,
+    BitErrorSubmitRequest,
+    BitErrorSubmitResponse,
+    BitErrorView,
+    DemoBitErrorCase,
+    DemoBitErrorRequest,
+    DemoBitErrorResult,
     DemoResult,
     DemoRunRequest,
     DemoStep,
+    FrameView,
     ImageDetail,
     ImageSubmitRequest,
     ImageSubmitResponse,
@@ -57,7 +65,19 @@ DESCRIPTION = """
    一致后才交付整幅图像。
 5. 所有时刻都是模拟时钟毫秒，`advance` 一次可推进任意毫秒。
 
-用 `/demo/run` 可一键复现“传输中途插入对时帧并改上限”的联调场景。
+**误码模拟**
+
+- `POST /bit-errors` 指定未来某个模拟毫秒和一位（0 为最低位，0..7），
+  到点只翻转收端在该毫秒收到的那一个图像段字节；段头和数据都算。
+- 只作用于收端：发端照原规则发完所有段（包括末段标志被翻坏的情况），
+  其他帧的占线和到达时刻不变。
+- 该毫秒没有图像字节（线路空闲、在发对时帧、或图像已发完）记为
+  `missed`，不改动任何字节。
+- 误码记录含帧号、段内字节位置（0 起，段头占前 2 个位置）、到达时刻
+  和原/坏字节。坏图不交付，`GET /images/{id}` 会给出 `delivery_reason`。
+
+用 `/demo/run` 可一键复现“传输中途插入对时帧并改上限”的联调场景；
+`/demo/bit-error` 一键实测段头误码、数据误码、未命中与末段标志误码。
 """
 
 app = FastAPI(
@@ -70,6 +90,7 @@ app = FastAPI(
         {"name": "sync", "description": "对时帧插入"},
         {"name": "config", "description": "图像分段上限"},
         {"name": "receive", "description": "接收机实际收到的字节与时刻"},
+        {"name": "bit-error", "description": "收端误码注入与记录"},
         {"name": "demo", "description": "一键端到端联调演示"},
     ],
 )
@@ -243,6 +264,44 @@ def change_segment_limit(request: SegmentLimitRequest) -> LimitChangeResponse:
 )
 def advance(request: AdvanceRequest) -> AdvanceResponse:
     return AdvanceResponse(**engine.advance(request.ms))
+
+
+@app.post(
+    "/bit-errors",
+    response_model=BitErrorSubmitResponse,
+    status_code=201,
+    tags=["bit-error"],
+    summary="预约一次收端误码：未来毫秒 + 翻转一位（0 为最低位）",
+)
+def submit_bit_error(request: BitErrorSubmitRequest) -> BitErrorSubmitResponse:
+    try:
+        result = engine.submit_bit_error(request.target_ms, request.bit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return BitErrorSubmitResponse(**result)
+
+
+@app.get(
+    "/bit-errors",
+    response_model=BitErrorListResponse,
+    tags=["bit-error"],
+    summary="误码记录（帧号 / 段内字节位置 / 到达时刻 / 命中或未命中）",
+)
+def list_bit_errors() -> BitErrorListResponse:
+    return BitErrorListResponse(**engine.get_bit_errors())
+
+
+@app.get(
+    "/bit-errors/{error_id}",
+    response_model=BitErrorView,
+    tags=["bit-error"],
+    summary="单条误码记录",
+)
+def get_bit_error(error_id: int) -> BitErrorView:
+    record = engine.get_bit_error(error_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="误码记录不存在。")
+    return BitErrorView(**record)
 
 
 @app.post(
@@ -451,4 +510,223 @@ def run_demo(request: DemoRunRequest) -> DemoResult:
         sync_frames=sync_frames,
         received_summary=checks,
         state=_state(),
+    )
+
+
+# ---------------------------------------------------- demo: receive bit errors
+_DEMO_BIT_ERROR_SCENARIOS = ("header", "data", "missed", "last_flag")
+
+
+def _demo_bit_error_target(scenario: str, content: bytes, limit: int) -> tuple[int, int]:
+    """Return (target_ms, bit) for a deterministic scenario.
+
+    With segment_limit bytes per segment (header included) the first
+    segment runs ms 0..limit, so its first byte (header byte 0) arrives at
+    ms 1 and its second byte (header byte 1) at ms 2.  Data bytes follow.
+    """
+    capacity = limit - SEGMENT_HEADER_BYTES
+    if scenario == "header":
+        # Header byte 1 carries the sequence number: bit 3 of byte 1 is
+        # sequence bit 3, so the received sequence jumps by 8.
+        return 2, 3
+    if scenario == "data":
+        return 3, 1  # first data byte of segment #0, bit 1
+    if scenario == "missed":
+        total_wire = _wire_bytes_for(content, limit)
+        return total_wire + 5, 0  # well after the last byte, line idle
+    if scenario == "last_flag":
+        # Final segment header byte 0, bit 7 = header bit 15 = LAST flag.
+        last_segment_start = _last_segment_start_ms(content, limit)
+        return last_segment_start + 1, 7
+    raise ValueError(f"unknown scenario {scenario!r}")
+
+
+def _wire_bytes_for(content: bytes, limit: int) -> int:
+    capacity = limit - SEGMENT_HEADER_BYTES
+    segments = (len(content) + capacity - 1) // capacity
+    return len(content) + SEGMENT_HEADER_BYTES * segments
+
+
+def _last_segment_start_ms(content: bytes, limit: int) -> int:
+    capacity = limit - SEGMENT_HEADER_BYTES
+    segments = (len(content) + capacity - 1) // capacity
+    return (segments - 1) * limit
+
+
+def _run_demo_bit_error_case(
+    scenario: str, content: bytes, limit: int
+) -> DemoBitErrorCase:
+    engine.reset()
+    engine.change_segment_limit(limit)
+    submitted = engine.submit_image(name=f"bit-error-{scenario}", content=content)
+    target_ms, bit = _demo_bit_error_target(scenario, content, limit)
+    scheduled = engine.submit_bit_error(target_ms, bit)
+    engine.advance(max(target_ms, _wire_bytes_for(content, limit)) + 50)
+
+    error = engine.get_bit_error(scheduled["error_id"])
+    assert error is not None
+    detail = engine.get_image(submitted["image_id"])
+    assert detail is not None
+    frames = engine.get_received(kind="image")["frames"]
+
+    total_wire = _wire_bytes_for(content, limit)
+    arrival_times_unchanged = all(
+        f["started_ms"] is not None
+        and f["first_byte_arrival_ms"] == f["started_ms"] + 1
+        and f["last_byte_arrival_ms"] == f["started_ms"] + f["wire_bytes"]
+        and f["completed_ms"] == f["started_ms"] + f["wire_bytes"]
+        for f in frames
+    )
+    wire_bytes_complete = sum(f["wire_bytes"] for f in frames) == total_wire
+    sender_sent_all = sum(f["content_bytes"] for f in frames) == len(content)
+
+    checks: dict[str, Any] = {
+        "scenario": scenario,
+        "target_ms": target_ms,
+        "bit": bit,
+        "error_status": error["status"],
+        "error_reason": error["reason"],
+        "error_frame_id": error["frame_id"],
+        "error_region": error["region"],
+        "error_byte_index_in_segment": error["byte_index_in_segment"],
+        "error_arrival_ms": error["arrival_ms"],
+        "segments_wire_bytes": [f["wire_bytes"] for f in frames],
+        "segments_completed_ms": [f["completed_ms"] for f in frames],
+        "arrivals_unaffected_by_error": arrival_times_unchanged,
+        "wire_bytes_received": sum(f["wire_bytes"] for f in frames),
+        "wire_bytes_expected": total_wire,
+        "sender_sent_every_segment": sender_sent_all and wire_bytes_complete,
+        "image_status": detail["status"],
+        "image_delivery_reason": detail["delivery_reason"],
+        "image_error": detail["error"],
+        "delivered_content_base64": detail["content_base64"],
+        "original_bytes": detail["original_bytes"],
+        "segments_after_error": detail["segments_after_error"],
+    }
+
+    if scenario == "header":
+        ok = bool(
+            error["status"] == "applied"
+            and error["region"] == "header"
+            and detail["status"] == "error"
+            and detail["content_base64"] is None
+            and checks["arrivals_unaffected_by_error"]
+        )
+        message = (
+            "段头字节被翻位：收端按实收段头解析出错误段序号，"
+            "拼接中断；坏图不交付，发端仍按原规则发完全部段。"
+        )
+    elif scenario == "data":
+        ok = bool(
+            error["status"] == "applied"
+            and error["region"] == "data"
+            and detail["status"] == "error"
+            and detail["content_base64"] is None
+            and detail["received_sha256"] != detail["original_sha256"]
+            and checks["sender_sent_every_segment"]
+        )
+        message = (
+            "数据字节被翻位：整段收齐后拼装校验 SHA-256 不一致，"
+            "坏图不交付；其余段到达时刻不变。"
+        )
+    elif scenario == "missed":
+        ok = bool(
+            error["status"] == "missed"
+            and error["reason"] == "no_image_byte_at_target_ms"
+            and error["frame_id"] is None
+            and detail["status"] == "delivered"
+            and detail["verified"] is True
+        )
+        message = (
+            "该毫秒线路已空闲、没有图像字节：误码记为未命中，"
+            "未改动任何字节，原图正常交付。"
+        )
+    else:  # last_flag
+        ok = bool(
+            error["status"] == "applied"
+            and error["region"] == "header"
+            and detail["status"] == "error"
+            and detail["content_base64"] is None
+            and len(frames) == len(
+                range(0, len(content), limit - SEGMENT_HEADER_BYTES)
+            )
+            and all(f["completed_ms"] is not None for f in frames)
+        )
+        message = (
+            "末段标志被翻坏：收端误以为还有后续段而不交付；"
+            "发端不清状态，仍按原规则把余段全部发完，其他帧时刻不变。"
+        )
+
+    return DemoBitErrorCase(
+        scenario=scenario,
+        ok=ok,
+        message=message,
+        target_ms=target_ms,
+        bit=bit,
+        error=BitErrorView(**error),
+        image=ImageDetail(**detail),
+        frames=[FrameView(**f) for f in frames],
+        checks=checks,
+    )
+
+
+@app.post(
+    "/demo/bit-error",
+    response_model=DemoBitErrorResult,
+    tags=["demo"],
+    summary="一键实测：段头误码 / 数据误码 / 未命中 / 末段标志误码",
+)
+def run_bit_error_demo(request: DemoBitErrorRequest) -> DemoBitErrorResult:
+    bad = [s for s in request.scenarios if s not in _DEMO_BIT_ERROR_SCENARIOS]
+    if bad:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "scenarios 只能取 "
+                + "/".join(_DEMO_BIT_ERROR_SCENARIOS)
+                + f"；收到 {bad}。"
+            ),
+        )
+    if not request.scenarios:
+        raise HTTPException(status_code=422, detail="scenarios 不能为空。")
+    if not (MIN_SEGMENT_LIMIT <= request.segment_limit <= MAX_SEGMENT_LIMIT):
+        raise HTTPException(
+            status_code=422,
+            detail=f"segment_limit 需在 {MIN_SEGMENT_LIMIT}..{MAX_SEGMENT_LIMIT}。",
+        )
+    content = (
+        _decode_base64(request.image_base64, "image_base64")
+        if request.image_base64
+        else _demo_image_bytes()
+    )
+    if not content:
+        raise HTTPException(status_code=422, detail="图像内容不能为空。")
+    if len(content) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=422, detail=f"图像最大 {MAX_IMAGE_BYTES} 字节。")
+
+    cases = [
+        _run_demo_bit_error_case(scenario, content, request.segment_limit)
+        for scenario in request.scenarios
+    ]
+    predicted_total = max(
+        max(c.target_ms, _wire_bytes_for(content, request.segment_limit))
+        for c in cases
+    )
+    if predicted_total > request.max_total_ms:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"演示最长需要推进 {predicted_total} ms，超过 max_total_ms。"
+            ),
+        )
+    ok = all(case.ok for case in cases)
+    return DemoBitErrorResult(
+        ok=ok,
+        message=(
+            "误码模拟符合预期：段头误码导致拼段失败、数据误码导致校验失败，"
+            "坏图均不交付；未命中不改动字节；发端始终把余段按原规则发完。"
+            if ok
+            else "有场景未通过，请查看各 case 的 checks。"
+        ),
+        cases=cases,
     )

@@ -227,3 +227,179 @@ def test_demo_endpoint_runs_the_integration_scenario():
     sizes = sorted({s["wire_bytes"] for s in body["image"]["segments"]})
     assert len(sizes) >= 2
     assert max(sizes) == 40
+
+
+# --------------------------------------------------------------- bit errors
+def test_bit_error_endpoints_appear_in_openapi():
+    schema = client.get("/openapi.json").json()
+    assert "/bit-errors" in schema["paths"]
+    assert "/bit-errors/{error_id}" in schema["paths"]
+    assert "/demo/bit-error" in schema["paths"]
+    post = schema["paths"]["/bit-errors"]["post"]
+    props = post["requestBody"]["content"]["application/json"]["schema"]
+    assert props["$ref"].endswith("BitErrorSubmitRequest")
+
+
+def test_bit_error_header_case_via_api():
+    client.post("/segment-limit", json={"limit": 12})
+    client.post("/images", json={"content_base64": _b64(_payload(20))})
+    scheduled = client.post("/bit-errors", json={"target_ms": 2, "bit": 3})
+    assert scheduled.status_code == 201
+    body = scheduled.json()
+    assert body["status"] == "pending"
+    assert body["mask_hex"] == "08"
+
+    advance = client.post("/advance", json={"ms": 1000}).json()
+    assert advance["images_delivered"] == []
+
+    record = client.get(f"/bit-errors/{body['error_id']}").json()
+    assert record["status"] == "applied"
+    assert record["region"] == "header"
+    assert record["frame_id"] == 1
+    assert record["byte_index_in_segment"] == 1
+    assert record["arrival_ms"] == 2
+    assert record["original_byte"] ^ record["corrupted_byte"] == 0x08
+
+    detail = client.get("/images/1").json()
+    assert detail["status"] == "error"
+    assert detail["content_base64"] is None
+    assert detail["delivery_reason"].startswith("withheld:")
+    assert "segment_header_corrupted" in detail["error"]
+    assert detail["data_bytes_assembled"] == 0  # receiver rejected at segment #0
+    assert detail["segments_after_error"] == 1
+
+    frames = client.get("/received", params={"kind": "image"}).json()["frames"]
+    assert [f["completed_ms"] for f in frames] == [12, 24]
+    assert detail["segments"][0]["received_header_hex"] != detail["segments"][0]["header_hex"]
+    assert detail["segments"][0]["header_bit_errors"] == 1
+
+    state = client.get("/state").json()
+    assert state["counts"]["bit_errors_applied"] == 1
+    assert state["counts"]["images_in_error"] == 1
+
+
+def test_bit_error_data_case_is_withheld_via_api():
+    client.post("/segment-limit", json={"limit": 12})
+    client.post("/images", json={"content_base64": _b64(_payload(20))})
+    client.post("/bit-errors", json={"target_ms": 5, "bit": 0})
+    client.post("/advance", json={"ms": 1000})
+
+    record = client.get("/bit-errors/1").json()
+    assert record["status"] == "applied"
+    assert record["region"] == "data"
+    assert record["data_byte_index"] == 2
+    detail = client.get("/images/1").json()
+    assert detail["status"] == "error"
+    assert detail["data_bytes_assembled"] == 20
+    assert detail["delivery_reason"].startswith("withheld:")
+    assert client.get("/state").json()["counts"]["images_delivered"] == 0
+
+
+def test_bit_error_missed_via_api():
+    client.post("/segment-limit", json={"limit": 12})
+    client.post("/images", json={"content_base64": _b64(_payload(10))})
+    client.post("/advance", json={"ms": 12})  # line is now idle
+    client.post("/bit-errors", json={"target_ms": 40, "bit": 2})
+    client.post("/advance", json={"ms": 100})
+
+    record = client.get("/bit-errors/1").json()
+    assert record["status"] == "missed"
+    assert record["reason"] == "no_image_byte_at_target_ms"
+    assert record["frame_id"] is None
+    assert record["byte_index_in_segment"] is None
+    assert record["arrival_ms"] is None
+    assert client.get("/images/1").json()["status"] == "delivered"
+    counts = client.get("/state").json()["counts"]
+    assert counts["bit_errors_missed"] == 1
+    assert counts["images_delivered"] == 1
+
+
+def test_bit_error_bad_inputs():
+    assert client.post("/bit-errors", json={"target_ms": 1, "bit": 8}).status_code == 422
+    assert client.post("/bit-errors", json={"target_ms": 1, "bit": -1}).status_code == 422
+    assert client.post("/bit-errors", json={"target_ms": 0, "bit": 0}).status_code == 422
+    client.post("/advance", json={"ms": 7})
+    assert client.post("/bit-errors", json={"target_ms": 7, "bit": 0}).status_code == 422
+    assert client.get("/bit-errors/999").status_code == 404
+    assert client.post("/bit-errors", json={"target_ms": 8, "bit": 0}).status_code == 201
+
+
+def test_last_flag_bit_error_does_not_stop_sender_via_api():
+    client.post("/segment-limit", json={"limit": 12})
+    client.post("/images", json={"content_base64": _b64(_payload(20))})
+    client.post("/images", json={"content_base64": _b64(_payload(5))})
+    client.post("/sync", json={"content_base64": _b64(b"TCX")})
+    # Sync takes 0..3.  Segment #0 runs 3..15, the LAST segment 15..27; its
+    # header byte 0 arrives at 16.  Bit 7 clears the LAST flag (0x80 -> 0x00).
+    client.post("/bit-errors", json={"target_ms": 16, "bit": 7})
+    client.post("/advance", json={"ms": 1000})
+
+    record = client.get("/bit-errors/1").json()
+    assert record["status"] == "applied"
+    assert record["segment_seq"] == 1
+    first = client.get("/images/1").json()
+    assert first["status"] == "error"
+    assert first["content_base64"] is None
+    assert "exhausted_without_last_segment" in first["error"]
+    # The sender still sent both segments, then the next image.
+    frames = client.get("/received").json()["frames"]
+    assert [f["kind"] for f in frames] == ["sync", "image", "image", "image"]
+    assert frames[2]["wire_bytes"] == 12  # LAST segment was sent in full
+    assert frames[3]["image_id"] == 2
+    assert frames[3]["started_ms"] == 27
+    assert client.get("/images/2").json()["status"] == "delivered"
+
+
+def test_bit_error_demo_endpoint_runs_all_scenarios():
+    response = client.post("/demo/bit-error", json={})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    scenarios = [case["scenario"] for case in body["cases"]]
+    assert scenarios == ["header", "data", "missed", "last_flag"]
+    for case in body["cases"]:
+        assert case["checks"]["arrivals_unaffected_by_error"] is True
+        assert case["checks"]["sender_sent_every_segment"] is True
+        assert case["checks"]["wire_bytes_received"] == case["checks"][
+            "wire_bytes_expected"
+        ]
+    header = body["cases"][0]
+    assert header["error"]["region"] == "header"
+    assert header["image"]["status"] == "error"
+    assert header["image"]["content_base64"] is None
+    data = body["cases"][1]
+    assert data["error"]["region"] == "data"
+    assert data["image"]["delivered_ms"] is None
+    missed = body["cases"][2]
+    assert missed["error"]["status"] == "missed"
+    assert missed["image"]["status"] == "delivered"
+    last_flag = body["cases"][3]
+    assert last_flag["error"]["status"] == "applied"
+    assert last_flag["image"]["status"] == "error"
+    assert last_flag["checks"]["segments_after_error"] == 0
+
+
+def test_bit_error_demo_rejects_unknown_scenario():
+    response = client.post("/demo/bit-error", json={"scenarios": ["bogus"]})
+    assert response.status_code == 422
+    assert client.post("/demo/bit-error", json={"scenarios": []}).status_code == 422
+
+
+def test_last_flag_flipped_to_one_does_not_cut_sender_short():
+    client.post("/segment-limit", json={"limit": 12})
+    client.post("/images", json={"content_base64": _b64(_payload(30))})
+    client.post("/images", json={"content_base64": _b64(_payload(5))})
+    # Segment #0 header byte 0 arrives at ms 1; bit 7 sets the LAST flag
+    # on what is really a middle segment.
+    client.post("/bit-errors", json={"target_ms": 1, "bit": 7})
+    client.post("/advance", json={"ms": 1000})
+
+    first = client.get("/images/1").json()
+    assert first["status"] == "error"
+    assert first["content_base64"] is None
+    assert "image_length_mismatch" in first["error"]
+    assert first["segments_after_error"] == 2
+    frames = client.get("/received", params={"kind": "image"}).json()["frames"]
+    assert len(frames) == 4  # 3 segments of image 1 + 1 segment of image 2
+    assert sum(f["content_bytes"] for f in frames) == 35
+    assert client.get("/images/2").json()["status"] == "delivered"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 
 import pytest
@@ -381,3 +382,288 @@ def test_rejected_limit_while_sync_in_flight_reports_that_frame():
     assert result["in_flight_frame"]["bytes_received"] == 3
     engine.advance(100)
     assert engine.get_state()["counts"]["sync_frames_completed"] == 1
+
+
+# ------------------------------------------------------------- bit errors
+def _first_segment_bytes(engine: LinkEngine) -> dict:
+    return engine.get_received(kind="image")["frames"][0]
+
+
+def test_data_bit_error_is_withheld_after_full_assembly():
+    engine = LinkEngine(segment_limit=12)  # 10 data bytes per segment
+    engine.submit_image("img", _image(20))
+    # ms 1 = header byte 0, ms 2 = header byte 1, ms 3 = first data byte.
+    scheduled = engine.submit_bit_error(3, 1)
+    assert scheduled["status"] == "pending"
+    engine.advance(1000)
+
+    record = engine.get_bit_error(scheduled["error_id"])
+    assert record["status"] == "applied"
+    assert record["region"] == "data"
+    assert record["arrival_ms"] == 3
+    assert record["frame_id"] == 1
+    assert record["segment_seq"] == 0
+    assert record["byte_index_in_segment"] == SEGMENT_HEADER_BYTES  # first data byte
+    assert record["data_byte_index"] == 0
+    assert record["original_byte"] ^ record["corrupted_byte"] == 0b10
+
+    detail = engine.get_image(1)
+    assert detail["status"] == "error"
+    assert detail["verified"] is False
+    assert detail["content_base64"] is None
+    assert detail["data_bytes_assembled"] == 20  # whole segment still arrived
+    assert detail["received_sha256"] != detail["original_sha256"]
+    assert detail["delivery_reason"].startswith("withheld:")
+    assert "image_verification_failed" in detail["error"]
+    # The sender still sent every segment with unchanged timing.
+    frames = engine.get_received(kind="image")["frames"]
+    assert [f["wire_bytes"] for f in frames] == [12, 12]
+    assert [f["completed_ms"] for f in frames] == [12, 24]
+    assert sum(f["content_bytes"] for f in frames) == 20
+
+
+def test_segment_header_bit_error_breaks_sequence():
+    engine = LinkEngine(segment_limit=12)
+    engine.submit_image("img", _image(30))
+    # Header byte 1, bit 3 = sequence bit 3 -> received seq jumps from 0 to 8.
+    scheduled = engine.submit_bit_error(2, 3)
+    engine.advance(1000)
+
+    record = engine.get_bit_error(scheduled["error_id"])
+    assert record["status"] == "applied"
+    assert record["region"] == "header"
+    assert record["byte_index_in_segment"] == 1
+    assert record["arrival_ms"] == 2
+
+    first = engine.get_frame(1)
+    assert first["received_header_hex"] != first["header_hex"]
+    assert first["received_segment_seq"] == 8
+    assert first["segment_seq"] == 0
+
+    detail = engine.get_image(1)
+    assert detail["status"] == "error"
+    assert "segment_header_corrupted" in detail["error"]
+    assert detail["content_base64"] is None
+    assert detail["error_segment_frame_id"] == 1
+    # Sender keeps going: all three segments are still put on the wire.
+    frames = engine.get_received(kind="image")["frames"]
+    assert len(frames) == 3
+    assert all(f["completed_ms"] is not None for f in frames)
+    assert detail["segments_after_error"] == 2
+
+
+def test_bit_error_missed_when_no_image_byte_at_that_ms():
+    engine = LinkEngine(segment_limit=12)
+    engine.submit_image("img", _image(10))  # single 12-byte segment, 0..12
+    engine.advance(12)
+    # Line is idle after 12 ms and stays idle.
+    scheduled = engine.submit_bit_error(30, 0)
+    engine.advance(100)
+    record = engine.get_bit_error(scheduled["error_id"])
+    assert record["status"] == "missed"
+    assert record["reason"] == "no_image_byte_at_target_ms"
+    assert record["frame_id"] is None
+    assert record["arrival_ms"] is None
+    assert engine.get_image(1)["status"] == "delivered"
+    assert engine.get_image(1)["verified"] is True
+
+
+def test_bit_error_missed_when_sync_frame_owns_the_line():
+    engine = LinkEngine(segment_limit=12)
+    engine.submit_sync(b"S" * 5)
+    engine.advance(2)
+    scheduled = engine.submit_bit_error(3, 5)
+    engine.advance(100)
+    record = engine.get_bit_error(scheduled["error_id"])
+    assert record["status"] == "missed"
+    assert record["reason"] == "no_image_byte_at_target_ms"
+    sync = engine.get_received(kind="sync")["frames"][0]
+    assert sync["payload_base64"] == base64.b64encode(b"SSSSS").decode()
+
+
+def test_flipped_last_flag_keeps_sender_sending_remaining_segments():
+    engine = LinkEngine(segment_limit=12)  # capacity 10; 20 bytes = 2 segments
+    engine.submit_image("img", _image(20))
+    engine.submit_sync(b"TS", note="after-image")
+    # The queued sync frame takes the line first (0..2), so segment #0 runs
+    # 2..14 and segment #1 (LAST) 14..26.  Its header byte 0 arrives at 15;
+    # a LAST flag sits in header byte 0, bit 7, which flips 0x80 -> 0x00.
+    scheduled = engine.submit_bit_error(15, 7)
+    engine.advance(1000)
+
+    record = engine.get_bit_error(scheduled["error_id"])
+    assert record["status"] == "applied"
+    assert record["region"] == "header"
+    assert record["frame_id"] == 3  # frame 1 = sync, 2/3 = image segments
+    assert record["segment_seq"] == 1
+
+    last_frame = engine.get_frame(3)
+    assert last_frame["last_segment"] is True  # sender intent
+    assert last_frame["received_last_segment"] is False  # what arrived
+
+    detail = engine.get_image(1)
+    assert detail["status"] == "error"
+    assert detail["content_base64"] is None
+    assert "exhausted_without_last_segment" in detail["error"]
+
+    # Sender behaved normally: both segments went out with their planned
+    # sizes and the queued sync frame arrived at exactly the same time.
+    frames = engine.get_received()["frames"]
+    assert [f["kind"] for f in frames] == ["sync", "image", "image"]
+    assert [f["completed_ms"] for f in frames] == [2, 14, 26]
+    assert frames[1]["wire_bytes"] == frames[2]["wire_bytes"] == 12
+    assert frames[2]["header_bit_errors"] == 1
+
+
+def test_flipping_last_flag_of_final_segment_does_not_stop_sender():
+    engine = LinkEngine(segment_limit=12)
+    engine.submit_image("img", _image(20))
+    engine.submit_image("next", _image(10))
+    engine.submit_bit_error(13, 7)  # LAST flag of the very last segment
+    engine.advance(1000)
+
+    first = engine.get_image(1)
+    assert first["status"] == "error"
+    assert first["content_base64"] is None
+    assert first["segments_after_error"] == 0  # nothing left of this image
+
+    # The next image is unaffected and still delivered.
+    second = engine.get_image(2)
+    assert second["status"] == "delivered"
+    assert second["verified"] is True
+    frames = engine.get_received()["frames"]
+    assert frames[2]["image_id"] == 2
+    assert frames[2]["started_ms"] == 24
+
+
+def test_bit_errors_are_recorded_with_bit_mask_and_survive_reset():
+    engine = LinkEngine(segment_limit=12)
+    engine.submit_image("img", _image(5))
+    scheduled = engine.submit_bit_error(1, 7)  # header byte 0, MSB (LAST flag)
+    snapshot = engine.get_bit_errors()
+    assert snapshot["error_count"] == 1
+    assert snapshot["errors"][0]["status"] == "pending"
+    assert snapshot["errors"][0]["mask_hex"] == "80"
+    engine.advance(1)
+    applied = engine.get_bit_error(scheduled["error_id"])
+    assert applied["status"] == "applied"
+    engine.reset()
+    assert engine.get_bit_errors()["error_count"] == 0
+    assert engine.get_state()["counts"]["bit_errors_applied"] == 0
+
+
+@pytest.mark.parametrize("bad_bit", [-1, 8, 9])
+def test_bit_out_of_range_is_rejected(bad_bit):
+    engine = LinkEngine(segment_limit=12)
+    with pytest.raises(ValueError):
+        engine.submit_bit_error(1, bad_bit)
+
+
+def test_target_must_be_in_the_future():
+    engine = LinkEngine(segment_limit=12)
+    engine.advance(10)
+    with pytest.raises(ValueError):
+        engine.submit_bit_error(5, 0)  # already in the past
+    with pytest.raises(ValueError):
+        engine.submit_bit_error(10, 0)  # current clock is not the future
+    # The earliest legal target (next byte) works.
+    engine.submit_bit_error(11, 1)
+
+
+def test_multiple_errors_on_one_segment_are_all_recorded():
+    engine = LinkEngine(segment_limit=12)
+    engine.submit_image("img", _image(10))
+    a = engine.submit_bit_error(1, 0)
+    b = engine.submit_bit_error(1, 1)
+    engine.advance(1000)
+    records = engine.get_bit_errors()["errors"]
+    assert [r["status"] for r in records] == ["applied", "applied"]
+    assert all(r["frame_id"] == 1 for r in records)
+    first = engine.get_frame(1)
+    assert first["header_bit_errors"] == 2
+    # Two bit errors can cancel out only if they hit the same bit; these hit
+    # different bits, so the header no longer matches the sender's.
+    assert first["received_header_hex"] != first["header_hex"]
+    assert engine.get_image(1)["status"] == "error"
+    assert {a["error_id"], b["error_id"]} == {r["error_id"] for r in records}
+
+
+def test_bit_error_outcome_is_slice_invariant():
+    def run(chunks):
+        engine = LinkEngine(segment_limit=12)
+        engine.submit_image("img", _image(40))
+        engine.submit_bit_error(4, 6)
+        for chunk in chunks:
+            engine.advance(chunk)
+        return (
+            engine.get_bit_errors()["errors"],
+            engine.get_image(1)["status"],
+            engine.get_image(1)["error"],
+            [(f["frame_id"], f["completed_ms"]) for f in engine.get_received()["frames"]],
+        )
+
+    assert run([500]) == run([1] * 500) == run([3, 7, 1, 400])
+
+
+def test_error_inside_a_big_advance_sees_the_same_frame_layout():
+    engine = LinkEngine(segment_limit=12)
+    engine.submit_image("img", _image(40))
+    engine.submit_bit_error(25, 2)  # segment #2 (12..24), byte 12? -> check below
+    engine.advance(1000)
+    record = engine.get_bit_errors()["errors"][0]
+    if record["status"] == "applied":
+        frame = engine.get_frame(record["frame_id"])
+        assert frame["started_ms"] <= record["arrival_ms"] <= frame["completed_ms"]
+        assert record["arrival_ms"] == frame["started_ms"] + record["byte_index_in_segment"] + 1
+
+
+def test_last_flag_flipped_to_one_on_non_final_segment_still_sends_rest():
+    engine = LinkEngine(segment_limit=12)  # capacity 10; 30 bytes = 3 segments
+    engine.submit_image("img", _image(30))
+    engine.submit_image("next", _image(5))
+    # Segment #0 runs 0..12; its header byte 0 arrives at ms 1, and bit 7
+    # there is header bit 15 — flipping it makes a non-final segment
+    # *claim* to be the last one.
+    engine.submit_bit_error(1, 7)
+    engine.advance(1000)
+
+    record = engine.get_bit_errors()["errors"][0]
+    assert record["status"] == "applied"
+    assert record["segment_seq"] == 0
+    assert engine.get_frame(1)["received_last_segment"] is True
+    assert engine.get_frame(1)["last_segment"] is False
+
+    detail = engine.get_image(1)
+    assert detail["status"] == "error"
+    assert "image_length_mismatch" in detail["error"]
+    assert detail["content_base64"] is None
+    assert detail["segments_after_error"] == 2  # segments #1 and #2 still sent
+
+    # The sender never dropped the remaining segments; all original bytes
+    # went out and the next image followed immediately.
+    frames = engine.get_received()["frames"]
+    first_image_frames = [f for f in frames if f["image_id"] == 1]
+    assert len(first_image_frames) == 3
+    assert [f["wire_bytes"] for f in first_image_frames] == [12, 12, 12]
+    assert sum(f["content_bytes"] for f in first_image_frames) == 30
+    assert frames[-1]["image_id"] == 2
+    assert engine.get_image(2)["status"] == "delivered"
+
+
+def test_all_segment_bytes_are_sent_whatever_the_error():
+    """The sender side must never shorten an image because of a bit error."""
+    for target in range(1, 25):
+        for bit in range(8):
+            engine = LinkEngine(segment_limit=12)
+            engine.submit_image("img", _image(20))
+            engine.submit_bit_error(target, bit)
+            engine.advance(1000)
+            frames = engine.get_received(kind="image")["frames"]
+            assert sum(f["content_bytes"] for f in frames) == 20
+            assert [f["wire_bytes"] for f in frames] == [12, 12]
+            detail = engine.get_image(1)
+            assert detail["status"] in ("delivered", "error")
+            if detail["status"] == "delivered":
+                assert detail["content_base64"] is not None
+            else:
+                assert detail["content_base64"] is None
